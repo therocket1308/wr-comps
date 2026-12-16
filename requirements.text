@@ -1,0 +1,8 @@
+streamlit>=1.50
+nflreadpy
+polars
+pandas
+pyarrow
+numpy
+scikit-learn
+plotly
