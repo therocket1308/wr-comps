@@ -71,8 +71,9 @@ def build_features():
     ros = (ros.dropna(subset=["gsis_id"])
               .sort_values("season")
               .drop_duplicates(["season", "gsis_id"], keep="last")
-              [["season", "gsis_id", "height", "weight"]]
+              [["season", "gsis_id", "height", "weight", "headshot_url"]]
               .rename(columns={"gsis_id": "player_id"}))
+    wr = wr.drop(columns=["headshot_url"], errors="ignore")  # use the roster's version
     wr = wr.merge(ros, on=["season", "player_id"], how="left")
 
     team = _pd(nfl.load_team_stats(seasons=SEASONS, summary_level="reg"))
@@ -86,7 +87,7 @@ def build_features():
     wr["team_target_competition"] = tot - wr.target_share
 
     keep = ["player_id", "player_display_name", "season", "recent_team",
-            "targets"] + ALL_FEATS
+            "targets", "headshot_url"] + ALL_FEATS
     return wr[keep].reset_index(drop=True)
 
 
@@ -132,6 +133,7 @@ def find_comps(df, z, name, season, mode, n, exclude_same_player):
         closest = [LABELS[f] for f in feats[np.argsort(gap)[:3]]]
         rows.append({
             "row": idx,
+            "Photo": df.loc[idx, "headshot_url"] if pd.notna(df.loc[idx, "headshot_url"]) else None,
             "Player": df.loc[idx, "player_display_name"],
             "Season": int(df.loc[idx, "season"]),
             "Team": df.loc[idx, "recent_team"],
@@ -183,53 +185,100 @@ def map_chart(df, X, q_idx, comp_rows):
 
 
 # ---------------------------------------------------------------- page
+DEFAULT_PLAYER, DEFAULT_SEASON = "Justin Jefferson", 2022
+
 st.title("🏈 Who's He Like?")
 st.caption("Pick an NFL wide receiver season (2016-2025) and find the most similar "
            "receiver seasons, with an explanation of why they match.")
 
 df = build_features()
 z = zscores(df)
+names = sorted(df.player_display_name.unique())
+qp = st.query_params
+
+# Start from the link's settings (if any), otherwise from the defaults
+if "player" not in st.session_state:
+    st.session_state["player"] = qp.get("player", DEFAULT_PLAYER)
+if st.session_state["player"] not in names:
+    st.session_state["player"] = DEFAULT_PLAYER
+if "mode" not in st.session_state:
+    st.session_state["mode"] = qp.get("mode", list(MODES)[0])
+if st.session_state["mode"] not in MODES:
+    st.session_state["mode"] = list(MODES)[0]
 
 with st.sidebar:
     st.header("Settings")
-    mode = st.radio("What counts as similar?", list(MODES), help="Changes how much "
-                    "team context matters.")
+    mode = st.radio("What counts as similar?", list(MODES), key="mode",
+                    help="Changes how much team context matters.")
     st.caption(MODE_HELP[mode])
-    n = st.slider("Number of comps", 5, 20, 10)
-    exclude_same = st.checkbox("Hide the player's own other seasons", value=True)
+    n = st.slider("Number of comps", 5, 20, 10, key="n")
+    exclude_same = st.checkbox("Hide the player's own other seasons", value=True,
+                               key="exclude_same")
+    st.divider()
+    st.caption("The page address always holds a link to exactly what you are "
+               "looking at, so you can copy it and share it.")
+    st.markdown("[View the code on GitHub](https://github.com/therocket1308/wr-comps)")
 
-names = sorted(df.player_display_name.unique())
-default_name = names.index("Justin Jefferson") if "Justin Jefferson" in names else 0
 c1, c2 = st.columns([2, 1])
-name = c1.selectbox("Player", names, index=default_name)
-player_seasons = sorted(df[df.player_display_name == name].season.unique(), reverse=True)
-default_season = player_seasons.index(2022) if 2022 in player_seasons else 0
-season = c2.selectbox("Season", player_seasons, index=default_season)
+name = c1.selectbox("Player", names, key="player")
+player_seasons = sorted((int(s) for s in df[df.player_display_name == name].season.unique()),
+                        reverse=True)
+if "season" not in st.session_state:
+    try:
+        st.session_state["season"] = int(qp.get("season", DEFAULT_SEASON))
+    except ValueError:
+        st.session_state["season"] = DEFAULT_SEASON
+if st.session_state["season"] not in player_seasons:
+    st.session_state["season"] = player_seasons[0]
+season = c2.selectbox("Season", player_seasons, key="season")
 
 comp_table, X, q_idx = find_comps(df, z, name, season, mode, n, exclude_same)
 q = df.loc[q_idx]
 
-st.subheader(f"{name}, {season} ({q.recent_team})")
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Targets", int(q.targets))
-m2.metric("Target share", f"{q.target_share:.1%}")
-m3.metric("Avg. depth of target", f"{q.adot:.1f} yds")
-m4.metric("Yards per target", f"{q.yards_per_target:.1f}")
-m5.metric("Height / weight", f"{int(q.height)} in / {int(q.weight)} lb"
-          if pd.notna(q.height) and pd.notna(q.weight) else "n/a")
+# ---- selected player header
+h_img, h_info = st.columns([1, 6])
+if pd.notna(q.headshot_url):
+    h_img.image(q.headshot_url, width=110)
+with h_info:
+    st.subheader(f"{name}, {season} ({q.recent_team})")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Targets", int(q.targets))
+    m2.metric("Target share", f"{q.target_share:.1%}")
+    m3.metric("Avg. depth of target", f"{q.adot:.1f} yds")
+    m4.metric("Yards per target", f"{q.yards_per_target:.1f}")
+    m5.metric("Height / weight", f"{int(q.height)} in / {int(q.weight)} lb"
+              if pd.notna(q.height) and pd.notna(q.weight) else "n/a")
 
+# ---- comps table
 st.markdown("### Most similar receiver seasons")
-show = comp_table.drop(columns="row").copy()
-show["Target share"] = show["Target share"].map("{:.1%}".format)
-show["Avg. depth"] = show["Avg. depth"].map("{:.1f}".format)
-show["Yds/target"] = show["Yds/target"].map("{:.1f}".format)
-show["Team pass rate"] = show["Team pass rate"].map("{:.0%}".format)
-show["Match"] = show["Match"].map("{:.0f}%".format)
-st.dataframe(show, hide_index=True, width="stretch")
+table = comp_table.drop(columns="row").copy()
+table["Target share"] = table["Target share"] * 100
+table["Team pass rate"] = table["Team pass rate"] * 100
+st.dataframe(
+    table,
+    hide_index=True,
+    width="stretch",
+    column_config={
+        "Photo": st.column_config.ImageColumn("", width="small"),
+        "Match": st.column_config.ProgressColumn("Match", min_value=0, max_value=100,
+                                                 format="%d%%"),
+        "Target share": st.column_config.NumberColumn("Target share", format="%.1f%%"),
+        "Avg. depth": st.column_config.NumberColumn("Avg. depth", format="%.1f yds"),
+        "Yds/target": st.column_config.NumberColumn("Yds/target", format="%.1f"),
+        "Team pass rate": st.column_config.NumberColumn("Team pass rate", format="%.0f%%"),
+        "Season": st.column_config.NumberColumn("Season", format="%d"),
+    },
+)
 st.caption("Match = how close the comp is, compared with how far the typical "
            "receiver is (100% = identical, 0% = no closer than average). "
-           "Team pass rate is shown so you can see the offense each comp played in.")
+           "Team pass rate shows the offense each comp played in.")
 
+csv = table.drop(columns="Photo").round(3).to_csv(index=False).encode("utf-8")
+st.download_button("Download these comps (CSV)", csv,
+                   file_name=f"{name.replace(' ', '_')}_{season}_comps.csv",
+                   mime="text/csv")
+
+# ---- charts
 tab1, tab2 = st.tabs(["Why they match", "Map of all receivers"])
 with tab1:
     options = [f"{r.Player} {r.Season}" for r in comp_table.itertuples()]
@@ -272,4 +321,9 @@ mid-season appear under their last team, and small samples make some rates noisy
 """)
 
 st.caption("Built with Python, pandas, scikit-learn, Plotly, and Streamlit. "
-           "Data: nflverse.")
+           "Data: nflverse. Headshots: NFL, via nflverse.")
+
+# ---- remember this view in the page address so it can be shared
+st.query_params["player"] = name
+st.query_params["season"] = str(season)
+st.query_params["mode"] = mode
